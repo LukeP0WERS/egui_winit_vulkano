@@ -477,15 +477,16 @@ impl EguiSystem {
         self.egui_winit.take_egui_input(&self.window)
     }
 
-    /// Extracts the draw data for the frame, updates textures, and sends mesh primitive data required for rendering
-    /// to [`RenderEguiTask`].
+    /// Extracts the draw data for the frame, updates textures, and optionally sends mesh
+    /// primitive data to the [`RenderEguiTask`] when the task graph is provided.
     pub fn update_task_draw_data<W: 'static>(
         &mut self,
-        task_graph: &mut ExecutableTaskGraph<W>,
         full_output: FullOutput,
+        task_graph: Option<&mut ExecutableTaskGraph<W>>,
     ) {
         let (clipped_meshes, mut textures_delta) = self.extract_draw_data(full_output);
 
+        // process texture deltas to ensure a mapping between egui and vulkan textures
         self.update_textures(&mut textures_delta).unwrap();
 
         for id in textures_delta.free.drain() {
@@ -494,12 +495,15 @@ impl EguiSystem {
 
         let node_id = self.get_node_id();
 
-        let egui_node = task_graph.task_node_mut(node_id).unwrap();
-        egui_node
-            .task_mut()
-            .downcast_mut::<RenderEguiTask<W>>()
-            .unwrap()
-            .set_clipped_meshes(clipped_meshes);
+        // update the render egui task with the mesh data for this frame
+        if let Some(task_graph) = task_graph {
+            let egui_node = task_graph.task_node_mut(node_id).unwrap();
+            egui_node
+                .task_mut()
+                .downcast_mut::<RenderEguiTask<W>>()
+                .unwrap()
+                .set_clipped_meshes(clipped_meshes);
+        }
     }
 
     fn get_node_id(&self) -> NodeId {
