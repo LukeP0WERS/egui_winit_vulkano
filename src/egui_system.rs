@@ -493,10 +493,9 @@ impl EguiSystem {
             self.unregister_image(id);
         }
 
-        let node_id = self.get_node_id();
-
         // update the render egui task with the mesh data for this frame
         if let Some(task_graph) = task_graph {
+            let node_id = self.get_node_id();
             let egui_node = task_graph.task_node_mut(node_id).unwrap();
             egui_node
                 .task_mut()
