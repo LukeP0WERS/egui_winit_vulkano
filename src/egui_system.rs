@@ -65,7 +65,7 @@ use vulkano::{
 use vulkano_taskgraph::{
     Id, QueueFamilyType, Task, TaskContext, TaskError, TaskResult, command_buffer::{BufferImageCopy, CopyBufferToImageInfo, RecordingCommandBuffer}, descriptor_set::{SampledImageId, SamplerId}, graph::{AttachmentInfo, ExecutableTaskGraph, NodeId, ResourceMap, TaskGraph}, resource::{AccessTypes, Flight, HostAccessType, ImageLayoutType, Resources},
 };
-use winit::{event_loop::ActiveEventLoop, raw_window_handle::HandleError, window::Window};
+use winit::{raw_window_handle::HandleError, window::Window};
 
 #[cfg(feature = "image")]
 use crate::image_utils::{immutable_texture_from_file, AlphaMode};
@@ -169,14 +169,13 @@ pub struct EguiSystem {
 
 impl EguiSystem {
     /// Creates a new EguiSystem for rendering to the task graph.
-    /// - `event_loop`: The physical device that the [`Queue`] was created with must support
-    /// presentation to the event loop provided.
+    /// - `window`: The physical device [`Queue`] was created with must support presentation to the
+    /// window provided.
     /// - `queue`: You must verify that the [`Queue`] supports image transfer operations.
     /// - `staging_allocator`: can be optionally provided for temporary allocation of staging buffers.
     /// A `BumpAllocator` works well here if its properly managed with the rest of your program.
     ///
     pub fn new(
-        event_loop: &ActiveEventLoop,
         window: &Arc<Window>,
         queue: &Arc<Queue>,
         resources: &Arc<Resources>,
@@ -199,7 +198,7 @@ impl EguiSystem {
         let max_texture_side = physical_device.properties().max_image_dimension2_d as usize;
 
         let presentation_support = physical_device
-            .try_presentation_support(queue_index, event_loop)
+            .try_presentation_support(queue_index, window)
             .map_err(|err| EguiSystemError::HandleError(err))?;
         if !presentation_support {
             return Err(EguiSystemError::PresentationNotSupported);
@@ -221,7 +220,7 @@ impl EguiSystem {
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             egui_ctx.viewport_id(),
-            event_loop,
+            window,
             Some(window.scale_factor() as f32),
             Some(theme),
             Some(max_texture_side),
