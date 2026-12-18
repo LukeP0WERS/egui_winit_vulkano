@@ -65,7 +65,7 @@ use vulkano::{
 use vulkano_taskgraph::{
     Id, QueueFamilyType, Task, TaskContext, TaskError, TaskResult, command_buffer::{BufferImageCopy, CopyBufferToImageInfo, RecordingCommandBuffer}, descriptor_set::{SampledImageId, SamplerId}, graph::{AttachmentInfo, ExecutableTaskGraph, NodeId, ResourceMap, TaskGraph}, resource::{AccessTypes, Flight, HostAccessType, ImageLayoutType, Resources},
 };
-use winit::{raw_window_handle::HandleError, window::Window};
+use winit::{raw_window_handle::{HandleError, HasDisplayHandle}, window::Window};
 
 #[cfg(feature = "image")]
 use crate::image_utils::{immutable_texture_from_file, AlphaMode};
@@ -146,7 +146,6 @@ pub struct EguiSystem {
     output_in_linear_colorspace: bool,
     pub egui_ctx: egui::Context,
     pub egui_winit: egui_winit::State,
-    window: Arc<Window>,
 
     vertex_buffer_virtual_id: Id<Buffer>,
     vertex_buffer_ids: Vec<Id<Buffer>>,
@@ -169,14 +168,12 @@ pub struct EguiSystem {
 
 impl EguiSystem {
     /// Creates a new EguiSystem for rendering to the task graph.
-    /// - `window`: The physical device [`Queue`] was created with must support presentation to the
-    /// window provided.
     /// - `queue`: You must verify that the [`Queue`] supports image transfer operations.
     /// - `staging_allocator`: can be optionally provided for temporary allocation of staging buffers.
     /// A `BumpAllocator` works well here if its properly managed with the rest of your program.
     ///
     pub fn new(
-        window: &Arc<Window>,
+        display_handle: &impl HasDisplayHandle,
         queue: &Arc<Queue>,
         resources: &Arc<Resources>,
         flight_id: Id<Flight>,
@@ -198,7 +195,7 @@ impl EguiSystem {
         let max_texture_side = physical_device.properties().max_image_dimension2_d as usize;
 
         let presentation_support = physical_device
-            .try_presentation_support(queue_index, window)
+            .try_presentation_support(queue_index, display_handle)
             .map_err(|err| EguiSystemError::HandleError(err))?;
         if !presentation_support {
             return Err(EguiSystemError::PresentationNotSupported);
@@ -220,8 +217,8 @@ impl EguiSystem {
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             egui_ctx.viewport_id(),
-            window,
-            Some(window.scale_factor() as f32),
+            display_handle,
+            None,
             Some(theme),
             Some(max_texture_side),
         );
@@ -321,7 +318,6 @@ impl EguiSystem {
 
             egui_ctx,
             egui_winit,
-            window: window.clone(),
 
             staging_allocator: staging_allocator.map(|x| x.clone().as_dyn()),
             vertex_buffer_virtual_id,
@@ -434,8 +430,8 @@ impl EguiSystem {
     /// and only when this returns `false` pass on the events to your game.
     ///
     /// Note that egui uses `tab` to move focus between elements, so this will always return `true` for tabs.
-    pub fn update(&mut self, winit_event: &winit::event::WindowEvent) -> bool {
-        self.egui_winit.on_window_event(&self.window, winit_event).consumed
+    pub fn update(&mut self, window: &Window, winit_event: &winit::event::WindowEvent) -> bool {
+        self.egui_winit.on_window_event(window, winit_event).consumed
     }
 
     /// Begins Egui frame & runs the ui code for one frame.
@@ -443,7 +439,7 @@ impl EguiSystem {
     ///
     /// # Examples
     /// ```
-    /// let full_output = ctx.run_ui(raw_input, |ui| {
+    /// let full_output = ctx.run_ui(window, |ui| {
     ///     // modify ui here
     /// });
     /// // the output from run_ui must be provided here
@@ -451,8 +447,8 @@ impl EguiSystem {
     ///     &mut task_graph,
     ///     full_output,
     /// );
-    pub fn run_ui(&mut self, run_ui: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
-        let raw_input = self.egui_winit.take_egui_input(&self.window);
+    pub fn run_ui(&mut self, window: &Window, run_ui: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let raw_input = self.egui_winit.take_egui_input(window);
         self.egui_ctx.run_ui(raw_input, run_ui)
     }
 
@@ -461,7 +457,7 @@ impl EguiSystem {
     ///
     /// # Examples
     /// ```
-    /// let raw_input = egui_system.take_egui_input();
+    /// let raw_input = egui_system.take_egui_input(&window);
     /// let ctx = egui_system.context();
     /// let full_output = ctx.run_ui(raw_input, |ui| {
     ///     // modify ui here
@@ -472,8 +468,30 @@ impl EguiSystem {
     ///     full_output,
     /// );
     /// ```
-    pub fn take_egui_input(&mut self) -> egui::RawInput {
-        self.egui_winit.take_egui_input(&self.window)
+    pub fn take_egui_input(&mut self, window: &Window) -> egui::RawInput {
+        self.egui_winit.take_egui_input(window)
+    }
+
+    /// Handles the platform output of egui for one frame by applying it to the winit window.
+    /// This must be called after `run_ui`, with the `platform_output` taken from its output.
+    ///
+    /// # Examples
+    /// ```
+    /// let raw_input = egui_system.take_egui_input(&window);
+    /// let ctx = egui_system.context();
+    /// let mut full_output = ctx.run_ui(raw_input, |ui| {
+    ///     // modify ui here
+    /// });
+    /// let platform_output = std::mem::take(&mut full_output.platform_output);
+    /// egui_system.handle_platform_output(&window, platform_output);
+    /// // the output from run_ui must be provided here
+    /// egui_system.update_task_draw_data(
+    ///     &mut task_graph,
+    ///     full_output,
+    /// );
+    /// ```
+    pub fn handle_platform_output(&mut self, window: &Window, platform_output: egui::PlatformOutput) {
+        self.egui_winit.handle_platform_output(window, platform_output);
     }
 
     /// Extracts the draw data for the frame, updates textures, and optionally sends mesh
@@ -483,7 +501,11 @@ impl EguiSystem {
         full_output: FullOutput,
         task_graph: Option<&mut ExecutableTaskGraph<W>>,
     ) {
-        let (clipped_meshes, mut textures_delta) = self.extract_draw_data(full_output);
+        let (
+            clipped_meshes,
+            mut textures_delta,
+            pixels_per_point
+        ) = self.extract_draw_data(full_output);
 
         // process texture deltas to ensure a mapping between egui and vulkan textures
         self.update_textures(&mut textures_delta).unwrap();
@@ -500,7 +522,7 @@ impl EguiSystem {
                 .task_mut()
                 .downcast_mut::<RenderEguiTask<W>>()
                 .unwrap()
-                .set_clipped_meshes(clipped_meshes);
+                .set_clipped_meshes(clipped_meshes, pixels_per_point);
         }
     }
 
@@ -920,28 +942,21 @@ impl EguiSystem {
         Ok(())
     }
 
-    /// Returns the pixels per point of the window of this gui.
-    fn pixels_per_point(&self) -> f32 {
-        egui_winit::pixels_per_point(&self.egui_ctx, &self.window)
-    }
-
     fn extract_draw_data(
         &mut self,
         full_output: FullOutput,
-    ) -> (Vec<ClippedPrimitive>, TexturesDelta) {
+    ) -> (Vec<ClippedPrimitive>, TexturesDelta, f32) {
         let egui::FullOutput {
-            platform_output,
+            platform_output: _,
             textures_delta,
             shapes,
-            pixels_per_point: _,
+            pixels_per_point,
             viewport_output: _,
         } = full_output;
 
-        self.egui_winit.handle_platform_output(&self.window, platform_output);
+        let clipped_meshes = self.egui_ctx.tessellate(shapes, pixels_per_point);
 
-        let clipped_meshes = self.egui_ctx.tessellate(shapes, self.pixels_per_point());
-
-        (clipped_meshes, textures_delta)
+        (clipped_meshes, textures_delta, pixels_per_point)
     }
 
     /// Access egui's context (which can be used to e.g. set fonts, visuals etc)
@@ -1017,6 +1032,7 @@ pub struct RenderEguiTask<W: 'static + ?Sized> {
     extract_fn: ExtractEguiSystemFn<W>,
     pipeline: Option<Arc<GraphicsPipeline>>,
     clipped_meshes: Option<Vec<ClippedPrimitive>>,
+    pixels_per_point: f32,
     _marker: PhantomData<fn() -> W>,
 }
 
@@ -1030,6 +1046,7 @@ impl<W: 'static + ?Sized> RenderEguiTask<W> {
             extract_fn,
             pipeline: None,
             clipped_meshes: None,
+            pixels_per_point: 1.0,
             _marker: PhantomData,
         }
     }
@@ -1103,8 +1120,13 @@ impl<W: 'static + ?Sized> RenderEguiTask<W> {
         Ok(())
     }
 
-    pub fn set_clipped_meshes(&mut self, clipped_meshes: Vec<ClippedPrimitive>) {
+    pub fn set_clipped_meshes(
+        &mut self,
+        clipped_meshes: Vec<ClippedPrimitive>,
+        pixels_per_point: f32,
+    ) {
         self.clipped_meshes = Some(clipped_meshes);
+        self.pixels_per_point = pixels_per_point;
     }
 }
 
@@ -1137,7 +1159,7 @@ impl<W: 'static + ?Sized> Task for RenderEguiTask<W> {
             builder.as_raw().try_begin_debug_utils_label(debug_utils_label)?;
         }
 
-        let scale_factor = egui_system.pixels_per_point();
+        let scale_factor = self.pixels_per_point;
         let screen_size = [extent[0] as f32 / scale_factor, extent[1] as f32 / scale_factor];
         let output_in_linear_colorspace = egui_system.output_in_linear_colorspace.into();
 
